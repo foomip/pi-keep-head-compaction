@@ -1,6 +1,6 @@
 {
   "name": "pi-keep-head-compaction",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "Pi coding agent extension: keep the first N tokens of the conversation verbatim (in addition to the recent tail) when compaction summarizes the middle",
   "license": "MIT",
   "author": "Nelson Pascoal",
