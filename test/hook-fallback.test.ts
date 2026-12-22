@@ -20,20 +20,31 @@ interface RegisteredCommand {
 	handler: (args: string, ctx: unknown) => Promise<void>;
 }
 
-function captureExtension(): { handler: CompactHandler; commands: Record<string, RegisteredCommand> } {
+type AnyHandler = (event: unknown, ctx: unknown) => Promise<unknown>;
+
+function captureExtension(settings?: unknown): {
+	handler: CompactHandler;
+	handlers: Record<string, AnyHandler>;
+	commands: Record<string, RegisteredCommand>;
+} {
 	let handler: CompactHandler | undefined;
+	const handlers: Record<string, AnyHandler> = {};
 	const commands: Record<string, RegisteredCommand> = {};
 	extension({
-		on: (name: string, fn: CompactHandler) => {
-			if (name === "session_before_compact") handler = fn;
+		on: (name: string, fn: AnyHandler) => {
+			handlers[name] = fn;
+			if (name === "session_before_compact") handler = fn as CompactHandler;
 		},
 		registerCommand: (name: string, options: RegisteredCommand) => {
 			commands[name] = options;
 		},
-		getSettings: () => ({ compaction: { keepRecentTokens: 20000, reserveTokens: 2048 } }),
+		getSettings: () =>
+			settings === undefined
+				? { compaction: { keepRecentTokens: 20000, reserveTokens: 2048 } }
+				: settings,
 	} as never);
 	assert.ok(handler, "session_before_compact handler is registered");
-	return { handler, commands };
+	return { handler, handlers, commands };
 }
 
 function captureHandler(): CompactHandler {
@@ -80,6 +91,8 @@ function event(messages: unknown[] = [textMessage("x".repeat(400))]) {
 		},
 		branchEntries: [],
 		signal: new AbortController().signal,
+		reason: "manual",
+		willRetry: false,
 	};
 }
 
@@ -91,11 +104,17 @@ function event(messages: unknown[] = [textMessage("x".repeat(400))]) {
 function context(
 	cwd: string,
 	summary?: string,
-	status: { branchEntries?: unknown[]; entryCount?: number } = {},
+	status: {
+		branchEntries?: unknown[];
+		entryCount?: number;
+		findModel?: (provider: string, id: string) => unknown;
+		mode?: string;
+	} = {},
 ) {
 	const branchEntriesForStatus = status.branchEntries ?? [];
 	const entryCount = status.entryCount ?? 0;
 	const notified: string[] = [];
+	const statuses: Array<[string, string | undefined]> = [];
 	const calls: any[] = [];
 	setDelegationDepsFactoryForTests(() => ({
 		compact: async (preparation: { firstKeptEntryId: string; tokensBefore: number }) => {
@@ -113,12 +132,20 @@ function context(
 	}));
 	return {
 		notified,
+		statuses,
 		calls,
 		ctx: {
 			cwd,
+			mode: status.mode ?? "rpc",
+			hasUI: true,
 			model: { provider: "test", id: "test-model", contextWindow: 200000 },
-			modelRegistry: { find: () => undefined },
-			ui: { notify: (message: string) => notified.push(message) },
+			modelRegistry: {
+				find: (provider: string, id: string) => status.findModel?.(provider, id) ?? undefined,
+			},
+			ui: {
+				notify: (message: string) => notified.push(message),
+				setStatus: (key: string, text: string | undefined) => statuses.push([key, text]),
+			},
 			sessionManager: {
 				getBranch: () => branchEntriesForStatus,
 				getEntries: () => new Array(entryCount).fill({ type: "message" }),
@@ -408,6 +435,82 @@ test("the status command names the most recent stand-down reason", async () => {
 	const report = notified.join("\n");
 	assert.match(report, /last outcome: stood down: middle smaller than minMiddleTokens/);
 	assert.match(report, /head budget: 2000 tokens/);
+});
+
+test("session_compact confirms a proposed compaction with its trigger and head, and the proposal itself stays silent", async () => {
+	const cwd = projectWith({ headTokens: 100, minMiddleTokens: 10 });
+	const { handler, handlers } = captureExtension();
+	const { ctx, notified, statuses } = context(cwd, "MIDDLE SUMMARY");
+	const result = await handler(event([textMessage("h".repeat(400)), textMessage("m".repeat(300))]), ctx);
+	assert.ok(result?.compaction, "the handler proposes a compaction");
+	assert.deepEqual(notified, [], "no line is printed until the compaction is saved");
+	await handlers.session_compact!(
+		{
+			type: "session_compact",
+			compactionEntry: { details: { kind: "pi-keep-head-compaction", version: 2, headText: "HEAD" } },
+			fromExtension: true,
+			reason: "threshold",
+			willRetry: false,
+		},
+		ctx,
+	);
+	assert.equal(notified.length, 1);
+	assert.match(notified[0]!, /threshold/);
+	assert.match(notified[0]!, /head=1 messages/);
+	assert.match(notified[0]!, /summarizing 1 middle messages/);
+	assert.deepEqual(statuses, [], "setStatus is TUI-only");
+});
+
+test("session_compact reports a fallback when pi compacts after a stand-down", async () => {
+	const cwd = projectWith({ headTokens: 2000, minMiddleTokens: 100000 });
+	const { handler, handlers } = captureExtension();
+	const { ctx, notified } = context(cwd, "MIDDLE");
+	assert.equal(await handler(event(), ctx), undefined, "the extension stands down");
+	await handlers.session_compact!(
+		{ type: "session_compact", compactionEntry: { details: { readFiles: [] } }, fromExtension: false, reason: "manual", willRetry: false },
+		ctx,
+	);
+	assert.equal(notified.length, 1);
+	assert.match(notified[0]!, /manual/);
+	assert.match(notified[0]!, /pi default/);
+	assert.match(notified[0]!, /middle smaller than minMiddleTokens/);
+});
+
+test("session_compact_failed records the failure as the last outcome", async () => {
+	const cwd = projectWith({ headTokens: 100, minMiddleTokens: 10 });
+	const { handler, handlers, commands } = captureExtension();
+	const { ctx, notified } = context(cwd, "MIDDLE SUMMARY");
+	assert.ok((await handler(event([textMessage("h".repeat(400)), textMessage("m".repeat(300))]), ctx))?.compaction);
+	await handlers.session_compact_failed!(
+		{ type: "session_compact_failed", reason: "manual", errorMessage: "Summarization failed: boom", aborted: false, fromExtension: true, willRetry: false },
+		ctx,
+	);
+	assert.equal(notified.length, 1);
+	assert.match(notified[0]!, /failed/);
+	assert.match(notified[0]!, /Summarization failed: boom/);
+	await commands["keep-head-status"]!.handler("", ctx);
+	assert.match(notified.join("\n"), /last outcome: compaction failed \(manual\): Summarization failed: boom/);
+});
+
+test("the status command names the resolved summarizer model and pi defaults when settings are unavailable", async () => {
+	const cwd = projectWith({ headTokens: 100, model: "provider/override-model" });
+	const { commands } = captureExtension(undefined);
+	const { ctx, notified } = context(cwd, undefined, {
+		branchEntries: [textMessage("h".repeat(400)), textMessage("m".repeat(300))].map((message) => ({ type: "message", message })),
+		findModel: (provider, id) => (provider === "provider" && id === "override-model" ? { provider, id } : undefined),
+	});
+	await commands["keep-head-status"]!.handler("", ctx);
+	const report = notified.join("\n");
+	assert.match(report, /summarizer model: provider\/override-model \(override\)/);
+	assert.match(report, /head: 1 messages still verbatim \(no compaction yet\)/);
+});
+
+test("the status command falls back to pi's default keepRecentTokens when getSettings is unavailable", async () => {
+	const cwd = projectWith({ headTokens: 1000 });
+	const { commands } = captureExtension(null);
+	const { ctx, notified } = context(cwd);
+	await commands["keep-head-status"]!.handler("", ctx);
+	assert.match(notified.join("\n"), /pi keepRecentTokens 20000/);
 });
 
 afterEach(() => {

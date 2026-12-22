@@ -52,6 +52,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
 	compact,
 	convertToLlm,
+	DEFAULT_COMPACTION_SETTINGS,
 	estimateTokens,
 	findCutPoint,
 	serializeConversation,
@@ -296,6 +297,10 @@ export interface CompactionNotice {
 	/** Size of the head text re-emitted unchanged from an earlier compaction entry. */
 	retainedHeadChars?: number;
 	middleCount: number;
+	/** What triggered the compaction, when reporting a confirmed outcome. */
+	reason?: string;
+	/** Whether the aborted turn is retried after this compaction. */
+	willRetry?: boolean;
 }
 
 /** One line naming exactly what was kept verbatim and what was summarized. */
@@ -304,7 +309,10 @@ export function formatCompactionNotice(notice: CompactionNotice): string {
 		notice.retainedHeadChars !== undefined
 			? `head=${notice.retainedHeadChars} chars carried from the earlier compaction`
 			: `head=${notice.headMessages} messages`;
-	return `keep-head-compaction: ${notice.role} profile: ${notice.headTokens}h/${notice.tailTokens}t - preserving ${head} + tail=${notice.tailTokens}t verbatim, summarizing ${notice.middleCount} middle messages`;
+	const base = `keep-head-compaction: ${notice.role} profile: ${notice.headTokens}h/${notice.tailTokens}t - preserving ${head} + tail=${notice.tailTokens}t verbatim, summarizing ${notice.middleCount} middle messages`;
+	return notice.reason !== undefined
+		? `${base} (${notice.reason}${notice.willRetry ? ", retrying" : ""})`
+		: base;
 }
 
 interface PriorMarkerScan {
@@ -635,12 +643,19 @@ export interface ExtensionStatus {
 	filesRead: number;
 	filesModified: number;
 	maxTokens?: number;
+	summarizerModel: string;
 	lastOutcome: string;
 }
+
+/** A compaction decision awaiting its `session_compact` / `session_compact_failed` outcome. */
+type PendingOutcome =
+	| { kind: "proposed"; notice: CompactionNotice }
+	| { kind: "stood-down"; reason: string; trigger: string; notified: boolean };
 
 /** Mutable, per-extension-instance state for the status command. */
 interface StatusTracker {
 	lastOutcome: string;
+	pending: PendingOutcome | undefined;
 }
 
 export function buildStatusReport(
@@ -665,6 +680,7 @@ export function buildStatusReport(
 	} else {
 		lines.push("  head: not active");
 	}
+	lines.push(`  summarizer model: ${status.summarizerModel}`);
 	lines.push(`  session: ${status.messagesInSession} entries`);
 	lines.push(`  files: ${status.filesRead} read, ${status.filesModified} modified (cumulative)`);
 	lines.push(
@@ -678,14 +694,24 @@ export function buildStatusReport(
 }
 
 export default function (pi: ExtensionAPI) {
-	const statusTracker: StatusTracker = { lastOutcome: "no compaction decision taken yet" };
+	const statusTracker: StatusTracker = { lastOutcome: "no compaction decision taken yet", pending: undefined };
 	/** Record why the extension stood down, then return the stand-down value. */
-	function standDown(reason: string): undefined {
+	function standDown(
+		reason: string,
+		options: { trigger?: string; notified?: boolean } = {},
+	): undefined {
 		statusTracker.lastOutcome = `stood down: ${reason}`;
+		statusTracker.pending = {
+			kind: "stood-down",
+			reason,
+			trigger: options.trigger ?? "manual",
+			notified: options.notified ?? false,
+		};
 		return undefined;
 	}
 
 	pi.on("session_before_compact", async (event, ctx) => {
+		statusTracker.pending = undefined;
 		const { preparation, branchEntries, signal } = event;
 		const role = detectSessionRole();
 		const config = resolveRoleConfig(loadConfig(ctx.cwd), role);
@@ -701,7 +727,7 @@ export default function (pi: ExtensionAPI) {
 
 		// Documented opt-out: a zero head budget keeps no head, so hand back to
 		// pi's default compaction instead of summarizing a headless span.
-		if (headTokens <= 0) return standDown("head budget is 0")
+		if (headTokens <= 0) return standDown("head budget is 0", { trigger: event.reason })
 
 
 		// tailTokens overrides pi's compaction.keepRecentTokens: re-cut the tail
@@ -751,14 +777,14 @@ export default function (pi: ExtensionAPI) {
 		// prompt and merges it under "Turn Context (split turn)". Folding it into the
 		// middle span here used to produce a summary shaped differently from pi's.
 
-		if (head.length === 0 && middleSpan.length === 0) return standDown("nothing to preserve and nothing to summarize");
-		if (head.length === 0 && prior === undefined) return standDown("no head found within the budget");
+		if (head.length === 0 && middleSpan.length === 0) return standDown("nothing to preserve and nothing to summarize", { trigger: event.reason });
+		if (head.length === 0 && prior === undefined) return standDown("no head found within the budget", { trigger: event.reason });
 
 		if (
 			prior === undefined &&
 			middleSpan.reduce((sum, m) => sum + estimateTokens(m), 0) < config.minMiddleTokens
 		) {
-			return standDown("middle smaller than minMiddleTokens");
+			return standDown("middle smaller than minMiddleTokens", { trigger: event.reason });
 		}
 
 		const headText = prior ? prior.headText : serializeConversation(convertToLlm(head));
@@ -778,20 +804,23 @@ export default function (pi: ExtensionAPI) {
 		}
 		if (!model) {
 			ctx.ui.notify("keep-head-compaction: no active model, using default compaction", "warning");
-			return standDown("no active model");
+			return standDown("no active model", { trigger: event.reason, notified: true });
 		}
 
-		ctx.ui.notify(
-			formatCompactionNotice({
-				role,
-				headTokens,
-				tailTokens,
-				headMessages: head.length,
-				...(prior ? { retainedHeadChars: headText.length } : {}),
-				middleCount: middleSpan.length,
-			}),
-			"info",
-		);
+		// No line yet: the outcome is confirmed on `session_compact`, once pi
+		// has actually saved the compaction, not when it is merely proposed.
+		const notice: CompactionNotice = {
+			role,
+			headTokens,
+			tailTokens,
+			headMessages: head.length,
+			...(prior ? { retainedHeadChars: headText.length } : {}),
+			middleCount: middleSpan.length,
+			reason: event.reason,
+			willRetry: event.willRetry,
+		};
+		statusTracker.pending = { kind: "proposed", notice };
+		statusTracker.lastOutcome = `proposed ${event.reason} compaction, awaiting confirmation`;
 
 		try {
 			// The verbatim head is ours, never the host's input: the span handed to the
@@ -821,7 +850,10 @@ export default function (pi: ExtensionAPI) {
 				if (!signal.aborted) {
 					ctx.ui.notify("keep-head-compaction: summarizer gave no usable summary, using default compaction", "warning");
 				}
-				return standDown(signal.aborted ? "aborted during summarization" : "summarizer returned nothing usable");
+				return standDown(signal.aborted ? "aborted during summarization" : "summarizer returned nothing usable", {
+					trigger: event.reason,
+					notified: !signal.aborted,
+				});
 			}
 
 			const summary = [
@@ -834,7 +866,7 @@ export default function (pi: ExtensionAPI) {
 				delegated.summary,
 			].join("\n");
 
-			statusTracker.lastOutcome = `compacted: ${head.length ? `${head.length} head messages, ` : "head carried, "}${middleSpan.length} middle messages summarized`;
+			// lastOutcome stays "proposed" until session_compact confirms it.
 
 			return {
 				compaction: {
@@ -855,7 +887,63 @@ export default function (pi: ExtensionAPI) {
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
 			ctx.ui.notify(`keep-head-compaction failed: ${message} - using default compaction`, "error");
-			return standDown(`delegation threw: ${message}`);
+			return standDown(`delegation threw: ${message}`, { trigger: event.reason, notified: true });
+		}
+	});
+
+	// Confirm (or refute) the decision `session_before_compact` just made, now
+	// that pi has actually saved the compaction. One line per cycle: the
+	// confirmation when our entry landed, the fallback when pi's default ran.
+	pi.on("session_compact", (event, ctx) => {
+		const pending = statusTracker.pending;
+		statusTracker.pending = undefined;
+		if (!pending) return;
+		if (pending.kind === "proposed") {
+			const details = (event.compactionEntry as { details?: unknown } | undefined)?.details as
+				| Partial<MarkerDetails>
+				| undefined;
+			if (event.fromExtension && details?.kind === DETAILS_KIND) {
+				const line = formatCompactionNotice({
+					...pending.notice,
+					reason: event.reason,
+					willRetry: event.willRetry,
+				});
+				ctx.ui.notify(line, "info");
+				statusTracker.lastOutcome = line.replace(/^keep-head-compaction: /, "");
+				if (ctx.mode === "tui") {
+					const head = pending.notice.retainedHeadChars !== undefined
+						? `${pending.notice.retainedHeadChars} chars carried`
+						: `${pending.notice.headMessages} head messages`;
+					ctx.ui.setStatus("keep-head-compaction", `head retained: ${head}`);
+				}
+				return;
+			}
+			ctx.ui.notify(
+				`keep-head-compaction: ${event.reason} compaction fell back to pi default`,
+				"warning",
+			);
+			statusTracker.lastOutcome = `fell back to pi default (${event.reason})`;
+			return;
+		}
+		if (!pending.notified) {
+			ctx.ui.notify(
+				`keep-head-compaction: ${pending.trigger} compaction used pi default (stood down: ${pending.reason})`,
+				"info",
+			);
+			statusTracker.lastOutcome = `fell back to pi default (${pending.trigger}): stood down: ${pending.reason}`;
+		}
+	});
+
+	pi.on("session_compact_failed", (event, ctx) => {
+		const pending = statusTracker.pending;
+		statusTracker.pending = undefined;
+		const detail = event.errorMessage ?? (event.aborted ? "aborted" : "unknown error");
+		statusTracker.lastOutcome = `compaction failed (${event.reason}): ${detail}`;
+		if (pending?.kind === "proposed" && !event.aborted) {
+			ctx.ui.notify(
+				`keep-head-compaction: ${event.reason} compaction failed: ${detail}`,
+				"warning",
+			);
 		}
 	});
 
@@ -871,10 +959,35 @@ export default function (pi: ExtensionAPI) {
 				config.headTokens,
 				config.tailTokens,
 				ctx.model?.contextWindow ?? 0,
-				settings?.compaction?.reserveTokens ?? 0,
+				settings?.compaction?.reserveTokens ?? DEFAULT_COMPACTION_SETTINGS.reserveTokens,
 			);
 			const branch = ctx.sessionManager.getBranch();
 			const marker = findPriorMarker(branch);
+			// Without a marker, the head is still the opening messages of the
+			// current branch: report how many the scaled budget would keep.
+			const prospectiveHead = marker
+				? undefined
+				: splitHead(
+						branch.flatMap((entry) => {
+							const message = entryMessage(entry);
+							return message ? [message] : [];
+					}),
+					scaled.headTokens,
+				).head.length;
+			const summarizerModel = config.model
+				? (() => {
+						const slash = config.model.indexOf("/");
+						const found = ctx.modelRegistry.find(
+							config.model.slice(0, slash),
+							config.model.slice(slash + 1),
+						);
+						return found
+							? `${found.provider}/${found.id} (override)`
+							: `model override "${config.model}" not found, would fall back to session model`;
+					})()
+				: ctx.model
+					? `${ctx.model.provider}/${ctx.model.id} (session model)`
+					: "no active model";
 			const report = buildStatusReport({
 				role,
 				roleSignal:
@@ -886,12 +999,15 @@ export default function (pi: ExtensionAPI) {
 				tailTokens: scaled.tailTokens,
 				configuredHeadTokens: config.headTokens,
 				configuredTailTokens: config.tailTokens,
-				keepRecentTokens: settings?.compaction?.keepRecentTokens ?? 0,
+				keepRecentTokens:
+					settings?.compaction?.keepRecentTokens ?? DEFAULT_COMPACTION_SETTINGS.keepRecentTokens,
 				messagesInSession: ctx.sessionManager.getEntries().length,
 				...(marker ? { headCarriedChars: marker.headText.length } : {}),
+				...(prospectiveHead !== undefined ? { headMessages: prospectiveHead } : {}),
 				filesRead: marker?.readFiles.length ?? 0,
 				filesModified: marker?.modifiedFiles.length ?? 0,
 				...(config.maxTokens === undefined ? {} : { maxTokens: config.maxTokens }),
+				summarizerModel,
 				lastOutcome: statusTracker.lastOutcome,
 			});
 			ctx.ui.notify(report.join("\n"), "info");
