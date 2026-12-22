@@ -46,6 +46,28 @@ jobs:
           path: coverage/
           retention-days: 14
 
+  # Older Pi releases the extension still supports: install them over the
+  # lockfile's pinned version (--no-save keeps package-lock.json untouched)
+  # and run the same gates. The lockfile version is covered by `test`.
+  compat:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        pi-version: [1.9.1, 1.10.0]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22.19
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npm install --no-save --ignore-scripts "@earendil-works/pi-coding-agent@${{ matrix.pi-version }}" "@earendil-works/pi-ai@${{ matrix.pi-version }}"
+      - run: npx tsc --noEmit
+      - run: npm test
+
   # Only the publisher may write, and only for pushes to main, so pull request
   # jobs never hold a write token.
   publish-badges:
