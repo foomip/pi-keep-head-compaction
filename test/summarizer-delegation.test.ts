@@ -131,6 +131,40 @@ test("seeds from the newer native summary after an intervening native compaction
 	assert.ok(!previous.includes("<verbatim-conversation-start>"), "head text must not reach the summarizer");
 });
 
+test("delegates for a keyless local model when the host reports ok with no key or headers", async () => {
+	const captured: Capture[] = [];
+	const deps = {
+		...fakeDeps(captured),
+		// Keyless delegation hands the host no key at all, so use a fake
+		// without fakeDeps' apiKey-presence assertion.
+		compact: async (...args: any[]) => {
+			const [preparation, model, , headers, customInstructions, signal, thinkingLevel, , env, retry] = args;
+			captured.push({ preparation, model, customInstructions, signal, thinkingLevel, retry, env });
+			return {
+				summary: "## Goal\nstub",
+				firstKeptEntryId: "keep-1",
+				tokensBefore: 1234,
+				usage: { input: 10, output: 5 },
+			};
+		},
+		resolveAuth: async () => ({ ok: true, headers: {} }),
+	};
+	const { out } = await run({ deps });
+	assert.equal(captured.length, 1, "the host's ok verdict, not key presence, gates delegation");
+	assert.equal(out?.summary, "## Goal\nstub");
+});
+
+test("stands down when the host reports auth failure", async () => {
+	const captured: Capture[] = [];
+	const deps = {
+		...fakeDeps(captured),
+		resolveAuth: async () => ({ ok: false, error: 'No API key found for "smoke"' }),
+	};
+	const { out } = await run({ deps });
+	assert.equal(captured.length, 0);
+	assert.equal(out, undefined);
+});
+
 test("keeps a foreign previous summary when this extension has no marker", async () => {
 	const { captured } = await run({
 		preparation: preparationFixture({ previousSummary: "pi's own earlier summary" }),

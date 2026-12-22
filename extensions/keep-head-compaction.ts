@@ -443,7 +443,7 @@ export interface DelegationDeps {
 		callbacks: unknown,
 		sessionId: string | undefined,
 	) => Promise<DelegatedCompaction>;
-	resolveAuth: () => Promise<{ apiKey?: unknown; headers?: Record<string, string> }>;
+	resolveAuth: () => Promise<{ ok?: boolean; apiKey?: unknown; headers?: Record<string, string> }>;
 	getRetrySettings: () => Partial<RetrySettingsLike> | undefined;
 }
 
@@ -545,15 +545,21 @@ export async function summarizeMiddleSpan(args: MiddleSummaryArgs): Promise<Midd
 	const modelView =
 		args.maxTokensCap !== undefined ? { ...model, maxTokens: args.maxTokensCap } : model;
 
-	let auth: { apiKey?: unknown; headers?: Record<string, string> } | undefined;
+	let auth: { ok?: boolean; apiKey?: unknown; headers?: Record<string, string> } | undefined;
 	try {
 		auth = await deps.resolveAuth();
 	} catch {
 		return undefined;
 	}
-	const hasKey = typeof auth?.apiKey === "string" && auth.apiKey.length > 0;
-	const hasHeaders = !!auth?.headers && Object.keys(auth.headers).length > 0;
-	if (!hasKey && !hasHeaders) return undefined;
+	// The host's `ok` verdict is authoritative: a keyless local model resolves
+	// with ok:true and neither key nor headers, and pi calls it fine. Only
+	// hosts that predate `ok` fall back to judging key/header presence.
+	if (auth?.ok === false) return undefined;
+	if (auth?.ok !== true) {
+		const hasKey = typeof auth?.apiKey === "string" && auth.apiKey.length > 0;
+		const hasHeaders = !!auth?.headers && Object.keys(auth.headers).length > 0;
+		if (!hasKey && !hasHeaders) return undefined;
+	}
 
 	const retry: RetrySettingsLike = { ...DEFAULT_RETRY_SETTINGS, ...(deps.getRetrySettings() ?? {}) };
 
