@@ -243,6 +243,48 @@ test("a second compaction re-emits the head unchanged and grows the cumulative f
 	assert.deepEqual([...calls[0].fileOps.edited].sort(), ["new-change.ts", "old-change.ts"]);
 });
 
+test("an intervening native compaction seeds the update from its summary, not the older stored middle", async () => {
+	const priorEntry = {
+		id: "prior-compaction",
+		// type is checked by the scanner, so include it explicitly here
+		type: "compaction",
+		details: {
+			kind: "pi-keep-head-compaction",
+			version: 2,
+			headText: "OLD VERBATIM HEAD",
+			priorMiddleSummary: "old middle",
+			readFiles: [],
+			modifiedFiles: [],
+		},
+	};
+	const nativeEntry = {
+		type: "compaction",
+		id: "native-compaction",
+		details: { readFiles: [], modifiedFiles: [] },
+	};
+	const cwd = projectWith({ headTokens: 100, minMiddleTokens: 10 });
+	const { ctx, calls } = context(cwd, "NEW MIDDLE");
+	const base = event([textMessage("m".repeat(300))]);
+	const result = await captureHandler()(
+		{
+			...base,
+			branchEntries: [priorEntry, nativeEntry],
+			preparation: { ...base.preparation, previousSummary: "pi native summary: INTERVENING-DECISION-xyz" },
+		},
+		ctx,
+	);
+	assert.ok(result?.compaction);
+	assert.equal(
+		(result.compaction.details as Record<string, unknown>).headText,
+		"OLD VERBATIM HEAD",
+		"the head is still carried verbatim across the intervening native compaction",
+	);
+	assert.equal(calls.length, 1);
+	const seed = String(calls[0].previousSummary);
+	assert.ok(seed.includes("INTERVENING-DECISION-xyz"), "the native summary seeds the update, not just the older stored middle");
+	assert.ok(seed.includes("old middle"), "the older middle summary is still carried forward");
+});
+
 test("a version 1 marker still carries the head, with file lists from the current span only", async () => {
 	const priorEntry = {
 		type: "compaction",

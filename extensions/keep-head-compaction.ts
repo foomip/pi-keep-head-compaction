@@ -307,30 +307,52 @@ export function formatCompactionNotice(notice: CompactionNotice): string {
 	return `keep-head-compaction: ${notice.role} profile: ${notice.headTokens}h/${notice.tailTokens}t - preserving ${head} + tail=${notice.tailTokens}t verbatim, summarizing ${notice.middleCount} middle messages`;
 }
 
-/** Find the most recent compaction entry produced by this extension. */
-function findPriorMarker(branchEntries: SessionEntry[]): MarkerDetails | undefined {
+interface PriorMarkerScan {
+	marker: MarkerDetails | undefined;
+	/** A non-extension compaction entry sits after the marker: pi summarized on its own since. */
+	interveningNativeCompaction: boolean;
+}
+
+/**
+ * Find the most recent compaction entry produced by this extension, and
+ * whether pi compacted natively after it (a newer compaction entry without
+ * our marker). The native summary then covers a span the stored middle
+ * summary does not, so it must seed the next update instead of being
+ * replaced by the older stored summary.
+ */
+function scanPriorMarker(branchEntries: SessionEntry[]): PriorMarkerScan {
+	let interveningNativeCompaction = false;
 	for (let i = branchEntries.length - 1; i >= 0; i--) {
 		const entry = branchEntries[i] as { type?: string; details?: unknown };
 		if (entry.type !== "compaction" || entry.details === undefined) continue;
 		const details = entry.details as Partial<MarkerDetails>;
 		if (details.kind === DETAILS_KIND && typeof details.headText === "string") {
 			return {
-				kind: DETAILS_KIND,
-				// Version 1 markers carry no file lists; they still carry the head.
-				version: DETAILS_VERSION,
-				headText: details.headText,
-				priorMiddleSummary:
-					typeof details.priorMiddleSummary === "string" ? details.priorMiddleSummary : "",
-				readFiles: Array.isArray(details.readFiles)
-					? details.readFiles.filter((f): f is string => typeof f === "string")
-					: [],
-				modifiedFiles: Array.isArray(details.modifiedFiles)
-					? details.modifiedFiles.filter((f): f is string => typeof f === "string")
-					: [],
+				marker: {
+					kind: DETAILS_KIND,
+					// Version 1 markers carry no file lists; they still carry the head.
+					version: DETAILS_VERSION,
+					headText: details.headText,
+					priorMiddleSummary:
+						typeof details.priorMiddleSummary === "string" ? details.priorMiddleSummary : "",
+					readFiles: Array.isArray(details.readFiles)
+						? details.readFiles.filter((f): f is string => typeof f === "string")
+						: [],
+					modifiedFiles: Array.isArray(details.modifiedFiles)
+						? details.modifiedFiles.filter((f): f is string => typeof f === "string")
+						: [],
+				},
+				interveningNativeCompaction,
 			};
 		}
+		interveningNativeCompaction = true;
 	}
-	return undefined;
+	return { marker: undefined, interveningNativeCompaction };
+}
+
+/** Find the most recent compaction entry produced by this extension. */
+function findPriorMarker(branchEntries: SessionEntry[]): MarkerDetails | undefined {
+	return scanPriorMarker(branchEntries).marker;
 }
 
 function entryId(entry: SessionEntry | undefined): string {
@@ -446,6 +468,8 @@ export interface MiddleSummaryArgs {
 	env: Record<string, string | undefined>;
 	/** The middle summary this extension stored on the previous compaction. */
 	prior?: { priorMiddleSummary: string };
+	/** Pi compacted natively after the stored marker, so preparation.previousSummary is newer. */
+	interveningCompaction?: boolean;
 	/** File lists carried by a previous version-2 marker. */
 	priorFileLists?: { readFiles?: readonly string[]; modifiedFiles?: readonly string[] };
 	/** Configured output-budget override; absent means the model's own limit. */
@@ -479,11 +503,18 @@ export async function summarizeMiddleSpan(args: MiddleSummaryArgs): Promise<Midd
 
 	// Only OUR stored middle summary may seed the host's update path. The raw
 	// previousSummary of one of our compactions contains the verbatim head block,
-	// which must never be fed back through the summarizer.
+	// which must never be fed back through the summarizer. When pi compacted
+	// natively after our last compaction, its summary covers a newer span than
+	// the stored one, so seed from it (with the older middle kept underneath)
+	// instead of replacing newer history with stale marker state.
 	const previousSummary =
-		args.prior && args.prior.priorMiddleSummary
-			? args.prior.priorMiddleSummary
-			: preparation.previousSummary;
+		args.interveningCompaction && preparation.previousSummary
+			? [preparation.previousSummary, args.prior?.priorMiddleSummary]
+				.filter((s): s is string => typeof s === "string" && s.length > 0)
+				.join("\n\n## Earlier compacted history (before the intervening compaction)\n")
+			: args.prior && args.prior.priorMiddleSummary
+				? args.prior.priorMiddleSummary
+				: preparation.previousSummary;
 
 	// Pi skips hook-produced compactions when accumulating file lists, so the
 	// cumulative history is ours to carry. Written files merge into modified.
@@ -710,7 +741,8 @@ export default function (pi: ExtensionAPI) {
 			}
 		}
 
-		const prior = findPriorMarker(branchEntries);
+		const scan = scanPriorMarker(branchEntries);
+		const prior = scan.marker;
 		const { head, middle: middleSpan } = prior
 			? { head: [], middle: [...prep.messagesToSummarize] }
 			: splitHead(prep.messagesToSummarize, headTokens);
@@ -773,6 +805,7 @@ export default function (pi: ExtensionAPI) {
 				...(ctx.thinkingLevel !== undefined ? { thinkingLevel: ctx.thinkingLevel } : {}),
 				env: process.env,
 				...(prior ? { prior: { priorMiddleSummary: prior.priorMiddleSummary } } : {}),
+				...(prior && scan.interveningNativeCompaction ? { interveningCompaction: true } : {}),
 				...(prior
 					? {
 							priorFileLists: {

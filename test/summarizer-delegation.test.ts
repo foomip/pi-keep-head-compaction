@@ -119,6 +119,18 @@ test("feeds the stored middle summary, never the carried head, as previousSummar
 	assert.ok(!String(previous).includes("<verbatim-conversation-start>"), "head text must not reach the summarizer");
 });
 
+test("seeds from the newer native summary after an intervening native compaction, keeping the older middle", async () => {
+	const { captured } = await run({
+		preparation: preparationFixture({ previousSummary: "pi native summary: INTERVENING-DECISION-xyz" }),
+		prior: { priorMiddleSummary: "## Goal\nearlier middle only" },
+		interveningCompaction: true,
+	});
+	const previous = String(captured[0]!.preparation.previousSummary);
+	assert.ok(previous.includes("INTERVENING-DECISION-xyz"), "the newer native summary must not be replaced by the stored middle");
+	assert.ok(previous.includes("earlier middle only"), "the older middle summary is still carried forward");
+	assert.ok(!previous.includes("<verbatim-conversation-start>"), "head text must not reach the summarizer");
+});
+
 test("keeps a foreign previous summary when this extension has no marker", async () => {
 	const { captured } = await run({
 		preparation: preparationFixture({ previousSummary: "pi's own earlier summary" }),
