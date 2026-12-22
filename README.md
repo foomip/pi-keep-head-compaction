@@ -70,6 +70,13 @@ re-summarized, never duplicated, and never lost to the
 [re-compaction quirk](https://github.com/earendil-works/pi/issues/2608) where
 previously kept messages get silently re-summarized.
 
+**What "verbatim" means.** The head is Pi's serialized rendering of the
+opening messages (`serializeConversation`), not the raw transcript: user and
+assistant text and tool calls are preserved as text, **thinking blocks are
+omitted**, and **tool results are truncated to their first 2000 characters**.
+The head is byte-identical across compactions, but it is that serialization,
+not a replay of the original messages.
+
 **Never breaks compaction.** If anything goes wrong (no model, empty summary,
 aborted, middle too small to be worth it), the extension stands down and Pi's
 default compaction runs instead.
@@ -238,7 +245,11 @@ is performed.
 **Small context windows.** If `headTokens + tailTokens + reserveTokens`
 exceeds the model's context window, both budgets are scaled down
 proportionally (the head:tail ratio is preserved) to fit. An unknown context
-window uses the configured values as-is.
+window uses the configured values as-is. Scaling applies to a freshly carved
+head and to the tail; an **already-carried head is never re-cut** to fit a
+smaller window, so switching mid-session to a smaller model keeps the full
+carried head and compaction may fire again until the middle is exhausted -
+the head is always retained.
 
 **Follows the manual command.** `/compact focus on the auth refactor` passes those
 instructions straight to Pi's summarizer, and `/compact <text>` that cannot fit the

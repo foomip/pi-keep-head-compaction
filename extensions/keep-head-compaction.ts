@@ -16,6 +16,9 @@
  * retention boundary, so this is the only way to retain both ends), and is
  * re-emitted unchanged on every subsequent compaction via the entry's
  * `details` field - repeated compactions never re-summarize or duplicate it.
+ * "Verbatim" is pi's serialized rendering of the head (thinking omitted,
+ * tool results truncated to 2000 chars), and a carried head is never re-cut
+ * when the session switches to a smaller-window model.
  *
  * Configuration (optional), project overrides global, env overrides the head budget:
  *   - project:  <project>/.pi/keep-head-compaction.json
